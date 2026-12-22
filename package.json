@@ -6,12 +6,19 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "smoke": "tsx scripts/smoke.ts"
   },
   "dependencies": {
+    "cn": "^0.5.2",
+    "lucide-react": "^1.95.0",
     "next": "16.5.3",
+    "openpgp": "^6.3.3",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "react-force-graph-2d": "^1.29.4",
+    "shadcn": "^4.24.1",
+    "tw-animate-css": "^1.5.0"
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "4.3.3",
@@ -21,6 +28,13 @@
     "eslint": "^10",
     "eslint-config-next": "16.5.3",
     "tailwindcss": "4.3.3",
+    "tsx": "^4.23.16",
     "typescript": "^5"
+  },
+  "description": "Web of trust map: search a PGP key and see who certified it, from keyserver.ubuntu.com, verified in the browser.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/choo121600/wot-map.git"
   }
 }

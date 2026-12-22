@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Vendored affectUI components, kept as upstream ships them
+    "components/ui/**",
   ]),
 ]);
 

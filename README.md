@@ -1,36 +1,49 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Web of Trust Map
 
-## Getting Started
+Search a PGP key by email, key ID or fingerprint and see who certified it, and who certified them.
 
-First, run the development server:
+**https://choo121600.github.io/wot-map/**
+
+The sites that used to draw the OpenPGP web of trust (pgp.cs.uu.nl, Wotsap, Biglumber) stopped working after the
+SKS keyserver network fell apart in 2019. This one needs no server and no database of its own: it reads keys live
+from [keyserver.ubuntu.com](https://keyserver.ubuntu.com), one of the few keyservers that still keep third-party
+certifications.
+
+## How it works
+
+- The site is a static export. Your browser downloads keys straight from keyserver.ubuntu.com; nothing passes
+  through a server of ours, and searches are not logged anywhere but on the keyserver.
+- Every certification is verified with [OpenPGP.js](https://openpgpjs.org) against the signer's key before it is
+  drawn. Keyservers accept signatures without checking them, so ones that fail verification are hidden and counted.
+- The searched key is downloaded three times and merged, because the servers behind keyserver.ubuntu.com are not
+  always in sync.
+- Clicking a key shows its certifications. "Show its signers" adds the next hop; "Map from this key" starts over
+  from there. Links are shareable: `?q=<email or key ID>`.
+
+## Limits
+
+- A certification is stored on the key that received it. The keys someone *signed* only appear once those keys
+  are on the map.
+- Only certifications uploaded to keyserver.ubuntu.com are visible. `keys.openpgp.org` strips third-party
+  signatures, so uploading there does not help.
+- A signer whose key is not on the keyserver is drawn dashed; its signature cannot be verified.
+
+## Development
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm install
+npm run dev          # http://localhost:3000
+npm run build        # static site in out/
+npm run smoke -- you@example.com   # crawl one hop against the live keyserver from Node
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+`scripts/verify-negative.ts` checks that tampered and wrongly attributed certifications are rejected.
+`scripts/e2e.mjs` drives the built site in Chrome; it needs a global `playwright` and `out/` served at
+`http://localhost:4377/wot-map` (build with `PAGES_BASE_PATH=/wot-map`).
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Pushes to `main` deploy to GitHub Pages through `.github/workflows/pages.yml`.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## License
 
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+MIT. `components/ui/button-clean.tsx` and `components/ui/shimmer-loader.tsx` are adapted from the free,
+MIT-licensed components of [affectUI](https://www.affectui.com).
