@@ -8,9 +8,8 @@ import { Button } from "@/components/ui/button-clean";
 import { ShimmerText } from "@/components/ui/shimmer-loader";
 import { formatDate, parseUid } from "@/lib/format";
 import { KeyserverError, parseQuery, searchKeys, type Candidate } from "@/lib/keyserver";
-import { WotStore, type WotSnapshot } from "@/lib/wot";
+import { EMPTY_SNAPSHOT, WotStore } from "@/lib/wot";
 
-const EMPTY_SNAPSHOT: WotSnapshot = { rootId: null, nodes: [], edges: [], invalid: 0, busy: false };
 const EXAMPLES = ["choo121600@ubuntu.com"];
 
 type Phase =
@@ -205,6 +204,18 @@ export function WotApp() {
 
   const ready = snapshot.nodes.filter((n) => n.status === "ready").length;
   const loading = snapshot.nodes.filter((n) => n.status === "loading").length;
+  const hiddenCount = (status: string) => snapshot.hidden.filter((e) => e.status === status).length;
+  const hiddenParts = (
+    [
+      [hiddenCount("invalid"), "failed verification"],
+      [hiddenCount("withdrawn"), "withdrawn by the signer"],
+      [hiddenCount("signer-revoked"), "made by revoked keys"],
+      [hiddenCount("retired-uid"), "only on retired user IDs"],
+    ] as const
+  ).filter(([n]) => n > 0);
+  const hiddenSummary = hiddenParts.length
+    ? `Not drawn: ${hiddenParts.map(([n, label]) => `${n} ${label}`).join(", ")}.`
+    : null;
 
   return (
     <div className="flex h-dvh flex-col">
@@ -226,8 +237,8 @@ export function WotApp() {
               {loading > 0 && <> · loading {loading}</>}
             </p>
             <p className="mt-0.5 hidden text-neutral-500 sm:block">Arrows point from signer to signed key. Hover a key to trace its signatures.</p>
-            {snapshot.invalid > 0 && (
-              <p className="mt-0.5 text-amber-700">{snapshot.invalid} signatures failed verification and are hidden.</p>
+            {hiddenSummary && (
+              <p className="mt-0.5 text-amber-700">{hiddenSummary}</p>
             )}
           </div>
         </section>

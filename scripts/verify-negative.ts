@@ -15,19 +15,26 @@ async function freshCert() {
 async function main() {
   const signer = await fetchKey(SIGNER);
 
-  const genuine = await verifyCertification((await freshCert()).cert, signer.key);
+  const genuine = await verifyCertification((await freshCert()).cert, signer.key, {});
 
   const { cert: forgedCert } = await freshCert();
-  const tampered = forgedCert.packet.signatureData!.slice();
-  tampered[tampered.length - 1] ^= 0xff;
-  forgedCert.packet.signatureData = tampered;
-  const forged = await verifyCertification(forgedCert, signer.key);
+  for (const entry of forgedCert.entries) {
+    const tampered = entry.packet.signatureData!.slice();
+    tampered[tampered.length - 1] ^= 0xff;
+    entry.packet.signatureData = tampered;
+  }
+  const forged = await verifyCertification(forgedCert, signer.key, {});
 
   const { root, cert } = await freshCert();
-  const wrongSigner = await verifyCertification(cert, root.key);
+  const wrongSigner = await verifyCertification(cert, root.key, {});
 
-  console.log({ genuine, forged, wrongSigner });
-  if (!genuine || forged || wrongSigner) process.exit(1);
+  // A certification left only on a user ID the owner retired no longer vouches for the key
+  const { cert: retiredCert } = await freshCert();
+  const retiredUids = Object.fromEntries(retiredCert.uids.map((u) => [u, { created: null, reason: "uid-invalid" as const, comment: null }]));
+  const retired = await verifyCertification(retiredCert, signer.key, retiredUids);
+
+  console.log({ genuine, forged, wrongSigner, retired });
+  if (genuine !== "valid" || forged !== "invalid" || wrongSigner !== "invalid" || retired !== "retired-uid") process.exit(1);
 }
 
 main().catch((e) => {

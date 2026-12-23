@@ -33,22 +33,46 @@ export type Candidate = {
   uids: string[];
 };
 
+export type RevocationReason = "compromised" | "superseded" | "retired" | "uid-invalid" | "unspecified";
+
+export type Revocation = {
+  created: Date | null;
+  reason: RevocationReason;
+  /** Free text the owner gave with the revocation */
+  comment: string | null;
+};
+
+/** One signer's certification of one user ID, with any later revocation the signer issued for it */
+export type CertEntry = {
+  uid: string;
+  user: User;
+  packet: SignaturePacket;
+  /** Revocations by the same signer on this user ID, newer than the certification; checked on verify */
+  withdrawals: SignaturePacket[];
+};
+
+/** Everything one signer certified on this key, across its user IDs */
 export type Certification = {
   signer: string;
   uids: string[];
   created: Date | null;
   level: number;
-  revoked: boolean;
-  packet: SignaturePacket;
-  user: User;
+  entries: CertEntry[];
 };
+
+/** Result of checking a signer's certifications against the signer's key */
+export type CertVerdict = "valid" | "invalid" | "withdrawn" | "retired-uid";
 
 export type ParsedKey = {
   keyId: string;
   fingerprint: string;
+  /** User IDs the owner still uses come first, so uids[0] is a live identity whenever one exists */
   uids: string[];
+  /** User IDs the owner revoked ("no longer used"), by user ID string */
+  uidRevocations: Record<string, Revocation>;
   created: Date;
-  revoked: boolean;
+  /** Verified revocation of the whole key by its owner */
+  revocation: Revocation | null;
   expires: Date | null;
   algorithm: string;
   certifications: Certification[];
@@ -120,7 +144,7 @@ export async function searchKeys(query: Query): Promise<Candidate[]> {
         fingerprint,
         keyId: fingerprint.slice(-16),
         created: key.getCreationTime(),
-        revoked: key.revocationSignatures.length > 0,
+        revoked: (await verifiedKeyRevocation(key, fingerprint.slice(-16))) !== null,
         expired: expiration instanceof Date && expiration < now,
         uids: key.users.flatMap((u) => (u.userID ? [u.userID.userID] : [])),
       };
@@ -165,43 +189,104 @@ export async function fetchKey(id: string, copies = 1): Promise<ParsedKey> {
   }
 
   const keyId = key.getKeyID().toHex().toUpperCase();
+  const keyRevocation = await verifiedKeyRevocation(key, keyId);
+
+  const uidRevocations: Record<string, Revocation> = {};
   const bySigner = new Map<string, Certification>();
   for (const user of key.users) {
-    const revokedBy = new Set(user.revocationSignatures.map(issuerOf));
+    const label = uidLabel(user);
+    const uidRevocation = await verifiedUidRevocation(key, user, keyId);
+    if (uidRevocation && user.userID) uidRevocations[label] = uidRevocation;
     for (const sig of user.otherCertifications) {
       if (sig.signatureType === null || !CERTIFICATION_TYPES.has(sig.signatureType)) continue;
       const signer = issuerOf(sig);
       if (signer === keyId) continue;
+      const withdrawals = user.revocationSignatures.filter(
+        (r) => issuerOf(r) === signer && (!sig.created || !r.created || r.created >= sig.created),
+      );
+      const entry: CertEntry = { uid: label, user, packet: sig, withdrawals };
       const existing = bySigner.get(signer);
       if (existing) {
-        existing.uids.push(uidLabel(user));
+        existing.entries.push(entry);
+        if (!existing.uids.includes(label)) existing.uids.push(label);
         if (sig.created && (!existing.created || sig.created > existing.created)) existing.created = sig.created;
         continue;
       }
       bySigner.set(signer, {
         signer,
-        uids: [uidLabel(user)],
+        uids: [label],
         created: sig.created,
         level: sig.signatureType - enums.signature.certGeneric,
-        revoked: revokedBy.has(signer),
-        packet: sig,
-        user,
+        entries: [entry],
       });
     }
   }
 
+  const uids = key.users.flatMap((u) => (u.userID ? [u.userID.userID] : []));
+  uids.sort((a, b) => Number(a in uidRevocations) - Number(b in uidRevocations));
   const expiration = await key.getExpirationTime(undefined, PARSE_CONFIG).catch(() => null);
   return {
     keyId,
     fingerprint: key.getFingerprint().toUpperCase(),
-    uids: key.users.filter((u) => u.userID).map((u) => u.userID!.userID),
+    uids,
+    uidRevocations,
     created: key.getCreationTime(),
-    revoked: key.revocationSignatures.length > 0,
+    revocation: keyRevocation,
     expires: expiration instanceof Date ? expiration : null,
     algorithm: describeAlgorithm(key),
     certifications: [...bySigner.values()],
     key,
   };
+}
+
+function revocationOf(sig: SignaturePacket): Revocation {
+  const flag = sig.reasonForRevocationFlag;
+  const reason: RevocationReason =
+    flag === enums.reasonForRevocation.keyCompromised
+      ? "compromised"
+      : flag === enums.reasonForRevocation.keySuperseded
+        ? "superseded"
+        : flag === enums.reasonForRevocation.keyRetired
+          ? "retired"
+          : flag === enums.reasonForRevocation.userIDInvalid
+            ? "uid-invalid"
+            : "unspecified";
+  return { created: sig.created, reason, comment: sig.reasonForRevocationString?.trim() || null };
+}
+
+async function verifies(sig: SignaturePacket, signing: PublicKey, type: enums.signature, data: object): Promise<boolean> {
+  const issuing = signing.getKeys(sig.issuerKeyID)[0];
+  if (!issuing) return false;
+  try {
+    await sig.verify(issuing.keyPacket, type, data, sig.created ?? undefined, false, PARSE_CONFIG);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The key's own revocation, verified. Keyservers accept any packet, so an unverified one could be forged to
+ * make a key look dead. Revocations by a designated third-party revoker are not considered.
+ */
+async function verifiedKeyRevocation(key: PublicKey, keyId: string): Promise<Revocation | null> {
+  for (const sig of key.revocationSignatures) {
+    if (issuerOf(sig) !== keyId) continue;
+    if (await verifies(sig, key, enums.signature.keyRevocation, { key: key.keyPacket })) return revocationOf(sig);
+  }
+  return null;
+}
+
+/** The owner's revocation of a user ID, if it is verified and newer than the owner's latest self-signature */
+async function verifiedUidRevocation(key: PublicKey, user: User, keyId: string): Promise<Revocation | null> {
+  const latestSelf = Math.max(0, ...user.selfCertifications.map((s) => s.created?.getTime() ?? 0));
+  const data = { userID: user.userID, userAttribute: user.userAttribute, key: key.keyPacket };
+  for (const sig of user.revocationSignatures) {
+    if (issuerOf(sig) !== keyId) continue;
+    if ((sig.created?.getTime() ?? 0) < latestSelf) continue;
+    if (await verifies(sig, key, enums.signature.certRevocation, data)) return revocationOf(sig);
+  }
+  return null;
 }
 
 function describeAlgorithm(key: PublicKey): string {
@@ -212,20 +297,39 @@ function describeAlgorithm(key: PublicKey): string {
 }
 
 /**
- * Cryptographically checks a certification against the signer's key. Keyservers do not, so forged ones exist.
+ * Checks a signer's certifications against the signer's key. Keyservers do not, so forged ones exist.
  * User.verifyCertificate is not used: it demands a signing-capable key, while certifications are usually made
  * by certify-only primary keys.
+ *
+ * valid: at least one certification verifies, is not withdrawn, and is on a user ID the owner still uses.
+ * withdrawn: the signer later revoked every certification that verified.
+ * retired-uid: what remains is only on user IDs the owner revoked.
  */
-export async function verifyCertification(cert: Certification, signer: PublicKey): Promise<boolean> {
-  const issuing = signer.getKeys(cert.packet.issuerKeyID)[0];
-  if (!issuing || cert.packet.signatureType === null) return false;
-  const data = { userID: cert.user.userID, userAttribute: cert.user.userAttribute, key: cert.user.mainKey.keyPacket };
-  try {
-    await cert.packet.verify(issuing.keyPacket, cert.packet.signatureType, data, cert.packet.created ?? undefined, false, PARSE_CONFIG);
-    return true;
-  } catch {
-    return false;
+export async function verifyCertification(
+  cert: Certification,
+  signer: PublicKey,
+  uidRevocations: Record<string, Revocation>,
+): Promise<CertVerdict> {
+  let anyVerified = false;
+  let anyStanding = false;
+  for (const entry of cert.entries) {
+    const data = { userID: entry.user.userID, userAttribute: entry.user.userAttribute, key: entry.user.mainKey.keyPacket };
+    if (entry.packet.signatureType === null) continue;
+    if (!(await verifies(entry.packet, signer, entry.packet.signatureType, data))) continue;
+    anyVerified = true;
+    let withdrawn = false;
+    for (const w of entry.withdrawals) {
+      if (await verifies(w, signer, enums.signature.certRevocation, data)) {
+        withdrawn = true;
+        break;
+      }
+    }
+    if (withdrawn) continue;
+    anyStanding = true;
+    if (!(entry.uid in uidRevocations)) return "valid";
   }
+  if (!anyVerified) return "invalid";
+  return anyStanding ? "retired-uid" : "withdrawn";
 }
 
 export function keyserverUrl(fingerprint: string): string {

@@ -68,6 +68,17 @@ await page.waitForFunction(() => document.querySelector("[data-overlaps]"), null
 await page.waitForTimeout(10000);
 await page.screenshot({ path: `${shots}dense.png` });
 check((await overlaps()) === "0", `dense map has no overlapping cards (${await overlaps()})`);
+const spread = Number((await page.locator("[data-spread]").getAttribute("data-spread")).split(" ")[0]);
+check(spread < 0.4, `dense map is not packed around the middle (inner share ${spread})`);
+
+// Revocations: user IDs the owner retired are struck through, and certifications that no longer vouch are counted
+check((await page.getByText(/no longer used · \d{4}-/).count()) > 0, "retired user IDs are marked");
+check(/only on retired user IDs/.test(await page.getByText(/^Not drawn:/).innerText()), "certifications on retired user IDs are not drawn");
+
+// A key its owner revoked as superseded
+await page.goto(`${base}?q=EBFB1CA7434FC0E1`);
+await page.getByText(/The owner revoked this key: replaced by a new key/).waitFor({ timeout: 90000 });
+check(true, "revoked key shows the reason");
 
 // 4. key-ID deep link, and an ambiguous / unknown query
 await page.goto(`${base}?q=0xBE7A512CBC72067A`);

@@ -22,17 +22,16 @@ async function main() {
   const s = store.getSnapshot();
   const count = (st: string) => s.nodes.filter((n) => n.status === st).length;
   console.log(`nodes ready=${count("ready")} missing=${count("missing")} error=${count("error")}`);
-  const by = (st: string) => s.edges.filter((e) => e.status === st).length;
-  console.log(`edges valid=${by("valid")} unverifiable=${by("unverifiable")} invalid(hidden)=${s.invalid}`);
-  for (const n of s.nodes) console.log(`  ${n.id} ${n.status} ${n.key?.uids[0] ?? n.error ?? ""}`);
-  // invalid edges are hidden from the snapshot; recompute them so the smoke test can print which ones failed
-  const shown = new Set(s.edges.map((e) => e.id));
+  const by = (st: string) => [...s.edges, ...s.hidden].filter((e) => e.status === st).length;
+  console.log(
+    `edges valid=${by("valid")} unverifiable=${by("unverifiable")} | hidden invalid=${by("invalid")} withdrawn=${by("withdrawn")} signer-revoked=${by("signer-revoked")} retired-uid=${by("retired-uid")}`,
+  );
   for (const n of s.nodes) {
-    for (const c of n.key?.certifications ?? []) {
-      const id = `${c.signer}>${n.id}`;
-      if (!c.revoked && s.nodes.some((m) => m.id === c.signer) && !shown.has(id)) console.log(`  invalid ${id}`);
-    }
+    const k = n.key;
+    const flags = [k?.revocation && `REVOKED(${k.revocation.reason})`, ...Object.keys(k?.uidRevocations ?? {}).map((u) => `retired uid ${u}`)];
+    console.log(`  ${n.id} ${n.status} ${k?.uids[0] ?? n.error ?? ""} ${flags.filter(Boolean).join(" ")}`);
   }
+  for (const e of s.hidden) console.log(`  hidden ${e.id} ${e.status}`);
 }
 
 main().catch((e) => {

@@ -1,29 +1,48 @@
 "use client";
 
-import { Check, CircleDashed, Copy, ExternalLink, GitFork, Network } from "lucide-react";
+import { Ban, Check, CircleDashed, Copy, ExternalLink, GitFork, Network, Undo2, X } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button-clean";
 import { Skeleton } from "@/components/ui/shimmer-loader";
 import { describeLevel, formatDate, formatFingerprint, parseUid } from "@/lib/format";
-import { keyserverUrl } from "@/lib/keyserver";
-import type { EdgeStatus, WotNode, WotSnapshot } from "@/lib/wot";
+import { keyserverUrl, type Revocation } from "@/lib/keyserver";
+import { DRAWN, type EdgeStatus, type WotNode, type WotSnapshot } from "@/lib/wot";
+
+const REASONS: Record<Revocation["reason"], string> = {
+  compromised: "key compromised",
+  superseded: "replaced by a new key",
+  retired: "no longer used",
+  "uid-invalid": "no longer used",
+  unspecified: "no reason given",
+};
+
+export function describeRevocation(r: Revocation): string {
+  return `${REASONS[r.reason]} · ${formatDate(r.created)}${r.comment ? ` · “${r.comment}”` : ""}`;
+}
 
 function StatusMark({ status }: { status: EdgeStatus | undefined }) {
-  if (status === "valid")
-    return (
-      <span className="inline-flex items-center gap-1 text-xs text-emerald-700">
-        <Check className="size-3.5" aria-hidden />
-        verified
-      </span>
-    );
-  if (status === "unverifiable")
-    return (
-      <span className="inline-flex items-center gap-1 text-xs text-neutral-500">
-        <CircleDashed className="size-3.5" aria-hidden />
-        signer key missing
-      </span>
-    );
-  return <span className="text-xs text-neutral-500">checking…</span>;
+  const mark = (icon: React.ReactNode, label: string, tone: string) => (
+    <span className={`inline-flex shrink-0 items-center gap-1 text-xs ${tone}`}>
+      {icon}
+      {label}
+    </span>
+  );
+  switch (status) {
+    case "valid":
+      return mark(<Check className="size-3.5" aria-hidden />, "verified", "text-emerald-700");
+    case "unverifiable":
+      return mark(<CircleDashed className="size-3.5" aria-hidden />, "signer key missing", "text-neutral-500");
+    case "withdrawn":
+      return mark(<Undo2 className="size-3.5" aria-hidden />, "withdrawn by signer", "text-amber-700");
+    case "retired-uid":
+      return mark(<Ban className="size-3.5" aria-hidden />, "only on retired user IDs", "text-neutral-500");
+    case "signer-revoked":
+      return mark(<Ban className="size-3.5" aria-hidden />, "signer key revoked", "text-red-700");
+    case "invalid":
+      return mark(<X className="size-3.5" aria-hidden />, "failed verification", "text-red-700");
+    default:
+      return <span className="shrink-0 text-xs text-neutral-500">checking…</span>;
+  }
 }
 
 function CopyFingerprint({ fingerprint }: { fingerprint: string }) {
@@ -58,7 +77,7 @@ export function KeyPanel({
   onRemap: (fingerprint: string) => void;
 }) {
   const byId = new Map(snapshot.nodes.map((n) => [n.id, n]));
-  const edgeStatus = new Map(snapshot.edges.map((e) => [e.id, e.status]));
+  const edgeStatus = new Map([...snapshot.edges, ...snapshot.hidden].map((e) => [e.id, e.status]));
 
   if (node.status === "loading") {
     return (
@@ -85,7 +104,8 @@ export function KeyPanel({
 
   const key = node.key;
   const primary = parseUid(key.uids[0] ?? key.keyId);
-  const certs = key.certifications.filter((c) => !c.revoked);
+  const certs = key.certifications;
+  const expired = !key.revocation && key.expires !== null && key.expires < new Date();
   const signedHere = snapshot.edges.filter((e) => e.source === node.id).map((e) => e.target);
 
   return (
@@ -96,7 +116,13 @@ export function KeyPanel({
           <ul className="mt-1 space-y-0.5 text-sm text-neutral-600">
             {key.uids.map((uid) => {
               const parsed = parseUid(uid);
-              return <li key={uid} className="break-all">{parsed.email ?? uid}</li>;
+              const retired = key.uidRevocations[uid];
+              return (
+                <li key={uid} className="break-all">
+                  <span className={retired ? "text-neutral-400 line-through" : undefined}>{parsed.email ?? uid}</span>
+                  {retired && <span className="block text-xs text-neutral-500">{describeRevocation(retired)}</span>}
+                </li>
+              );
             })}
           </ul>
         </div>
@@ -126,11 +152,20 @@ export function KeyPanel({
           </div>
           <div>
             <dt className="text-xs text-neutral-500">Status</dt>
-            <dd className={key.revoked ? "text-red-700" : key.expires && key.expires < new Date() ? "text-amber-700" : ""}>
-              {key.revoked ? "Revoked" : key.expires && key.expires < new Date() ? "Expired" : "Valid"}
+            <dd className={key.revocation ? "text-red-700" : expired ? "text-amber-700" : ""}>
+              {key.revocation ? "Revoked" : expired ? "Expired" : "Valid"}
             </dd>
           </div>
         </dl>
+
+        {key.revocation && (
+          <p role="note" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800">
+            The owner revoked this key: {describeRevocation(key.revocation)}.
+            {key.revocation.reason === "superseded" || key.revocation.reason === "retired"
+              ? " Signatures it made before then still count."
+              : " Nothing it signed counts any more."}
+          </p>
+        )}
 
         <div className="flex flex-wrap gap-2">
           {!node.expanded && certs.length > 0 && (
@@ -155,6 +190,9 @@ export function KeyPanel({
         <h3 className="text-sm font-semibold">
           Certified by {certs.length} {certs.length === 1 ? "key" : "keys"}
         </h3>
+        <p className="mt-0.5 text-xs text-neutral-500">
+          Struck-through signatures no longer vouch for this key and are left off the map.
+        </p>
         {certs.length === 0 ? (
           <p className="mt-2 text-sm text-neutral-600">Nobody has certified this key on keyserver.ubuntu.com yet.</p>
         ) : (
@@ -167,10 +205,11 @@ export function KeyPanel({
                 const name = signer?.key ? parseUid(signer.key.uids[0] ?? cert.signer).name : null;
                 const onMap = Boolean(signer);
                 const status = edgeStatus.get(`${cert.signer}>${node.id}`);
+                const standing = status === undefined || DRAWN.has(status);
                 const body = (
                   <>
                     <span className="flex items-baseline justify-between gap-2">
-                      <span className="truncate font-medium">{name ?? cert.signer}</span>
+                      <span className={`truncate font-medium ${standing ? "" : "text-neutral-400 line-through"}`}>{name ?? cert.signer}</span>
                       <span className="shrink-0 text-xs text-neutral-500 tabular">{formatDate(cert.created)}</span>
                     </span>
                     <span className="flex items-center justify-between gap-2 text-xs text-neutral-500">

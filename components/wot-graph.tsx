@@ -1,8 +1,10 @@
 "use client";
 
+import { forceX, forceY } from "d3-force-3d";
 import dynamic from "next/dynamic";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ForceGraphMethods, LinkObject, NodeObject } from "react-force-graph-2d";
+import { ShimmerText } from "@/components/ui/shimmer-loader";
 import { parseUid } from "@/lib/format";
 import type { WotEdge, WotNode, WotSnapshot } from "@/lib/wot";
 
@@ -26,6 +28,7 @@ const INK = "rgba(0, 0, 0, 0.88)";
 const MUTED = "rgba(0, 0, 0, 0.45)";
 const LINK_DIM = "rgba(0, 0, 0, 0.04)";
 const PULSE = "rgba(0, 96, 226, 0.8)";
+const REVOKED = "rgba(215, 36, 0, 0.75)";
 const PULSE_SOFT = "rgba(0, 96, 226, 0.14)";
 const FONT = "Geist, ui-sans-serif, system-ui, sans-serif";
 
@@ -91,14 +94,10 @@ function rectCollide(gapX: number, gapY: number, passes = 3) {
             const sign = dx === 0 ? (i % 2 ? 1 : -1) : Math.sign(dx);
             a.x = (a.x ?? 0) - sign * ox * shareA;
             b.x = (b.x ?? 0) + sign * ox * shareB;
-            a.vx = 0;
-            b.vx = 0;
           } else {
             const sign = dy === 0 ? (j % 2 ? 1 : -1) : Math.sign(dy);
             a.y = (a.y ?? 0) - sign * oy * shareA;
             b.y = (b.y ?? 0) + sign * oy * shareB;
-            a.vy = 0;
-            b.vy = 0;
           }
         }
       }
@@ -122,6 +121,8 @@ function countOverlaps(nodes: GraphNode[]): number {
   }
   return count;
 }
+
+const EMPTY_DATA: { nodes: GraphNode[]; links: GraphLink[] } = { nodes: [], links: [] };
 
 const endpoint = (end: GraphLink["source"]) => (typeof end === "object" ? (end as GraphNode).id : String(end));
 
@@ -161,13 +162,21 @@ export function WotGraph({
     };
   }, []);
 
+  // The graph only takes a snapshot once every key has loaded and every signature is checked. Feeding it
+  // each intermediate snapshot restarts the layout per key, and a 150-key map shakes 150 times.
+  const settled = !snapshot.busy && snapshot.edges.every((e) => e.status !== "pending");
+  const [shown, setShown] = useState<WotSnapshot | null>(null);
+  if (settled && shown !== snapshot) setShown(snapshot);
+  const view = shown && shown.rootId === snapshot.rootId ? shown : null;
+
   const data = useMemo(() => {
-    const live = new Set(snapshot.nodes.map((n) => n.id));
+    if (!view) return EMPTY_DATA;
+    const live = new Set(view.nodes.map((n) => n.id));
     for (const id of cache.keys()) if (!live.has(id)) cache.delete(id);
-    const nodes = snapshot.nodes.map((node) => {
-      const isRoot = node.id === snapshot.rootId;
+    const nodes = view.nodes.map((node) => {
+      const isRoot = node.id === view.rootId;
       const name = nameOf(node);
-      const { w, h } = sizeOf(name, node.id.slice(-8));
+      const { w, h } = sizeOf(name, node.key?.revocation ? `${node.id.slice(-8)} · revoked` : node.id.slice(-8));
       const existing = cache.get(node.id);
       if (existing) {
         Object.assign(existing, { node, isRoot, name, w, h });
@@ -181,21 +190,32 @@ export function WotGraph({
       cache.set(node.id, created);
       return created;
     });
-    const links: GraphLink[] = snapshot.edges.map((edge) => ({ id: edge.id, source: edge.source, target: edge.target, edge }));
+    const links: GraphLink[] = view.edges.map((edge) => ({ id: edge.id, source: edge.source, target: edge.target, edge }));
     return { nodes, links };
-  }, [snapshot, cache]);
+  }, [view, cache]);
 
-  // Cards are wide, so they repel harder than force-graph's dot-sized defaults and never overlap
+  /**
+   * Forces are installed once the graph exists, before data reaches it, so the warm-up ticks already run
+   * with them. Installing them after the data arrived meant a second, visible layout run. The graph is
+   * loaded lazily, so a poll waits for it to mount.
+   */
+  const [forcesReady, setForcesReady] = useState(false);
   useEffect(() => {
-    const fg = graph.current;
-    if (!fg) return;
-    fg.d3Force("collide", rectCollide(GAP_X, GAP_Y));
-    fg.d3Force("charge")?.strength?.(-900);
-    // Dense maps have thousands of links; their pull is weakened so the cards can spread out
-    const perNode = data.links.length / Math.max(1, data.nodes.length);
-    fg.d3Force("link")?.distance?.(180).strength?.(Math.min(0.3, 1.5 / Math.max(1, perNode)));
-    fg.d3ReheatSimulation();
-  }, [data, size.width]);
+    if (forcesReady) return;
+    const timer = setInterval(() => {
+      const fg = graph.current;
+      if (!fg) return;
+      // Layout comes from repulsion and a gentle pull toward the middle only. Signature links are drawn but
+      // do not pull: in a web of trust nearly everyone signed everyone, and any pull packs the map into a ball.
+      fg.d3Force("collide", rectCollide(GAP_X, GAP_Y));
+      fg.d3Force("charge")?.strength?.(-1500);
+      fg.d3Force("link")?.strength?.(0);
+      fg.d3Force("gx", forceX<GraphNode>(0).strength(0.08));
+      fg.d3Force("gy", forceY<GraphNode>(0).strength(0.08));
+      setForcesReady(true);
+    }, 30);
+    return () => clearInterval(timer);
+  }, [forcesReady]);
 
   useEffect(() => {
     fittedCount.current = 0;
@@ -245,6 +265,11 @@ export function WotGraph({
   const linkAlpha = Math.max(0.025, Math.min(0.1, 0.1 * Math.sqrt(200 / Math.max(1, data.links.length))));
   const linkColor = `rgba(0, 0, 0, ${linkAlpha.toFixed(3)})`;
 
+  const loadedKeys = snapshot.nodes.filter((n) => n.status !== "loading").length;
+  const progress = snapshot.busy
+    ? `Loading ${loadedKeys} of ${snapshot.nodes.length} keys…`
+    : "Checking signatures…";
+
   const inFocus = (link: GraphLink) => focusId !== null && (endpoint(link.source) === focusId || endpoint(link.target) === focusId);
 
   return (
@@ -260,16 +285,18 @@ export function WotGraph({
           ref={graph}
           width={size.width}
           height={size.height}
-          graphData={data}
+          graphData={forcesReady ? data : EMPTY_DATA}
           backgroundColor="rgba(0,0,0,0)"
           minZoom={0.15}
           maxZoom={5}
-          cooldownTicks={160}
+          // The layout is computed before the first frame; what is left to watch is a short settle
+          warmupTicks={Math.min(400, 80 + data.nodes.length * 2)}
+          cooldownTicks={60}
           d3VelocityDecay={0.35}
-          cooldownTime={Math.min(9000, 3000 + data.nodes.length * 30)}
+          cooldownTime={2000}
           onEngineStop={() => {
             const fg = graph.current;
-            if (!fg) return;
+            if (!fg || !data.nodes.length) return;
             // The simulation can stop with links still holding cards together; settle them for good
             const settle = rectCollide(GAP_X, GAP_Y, 20);
             settle.initialize(data.nodes);
@@ -279,8 +306,13 @@ export function WotGraph({
               overlaps = countOverlaps(data.nodes);
             }
             wrap.current?.setAttribute("data-overlaps", String(overlaps));
-            // Wait for the keys still loading, so the first fit is not made around the searched key alone
-            if (!snapshot.busy && data.nodes.length > fittedCount.current) {
+            { // For tests: share of keys within half the map radius. A uniform disc gives 0.25, a ball packed
+              // around the middle gives much more
+              const rs = data.nodes.filter((n) => !n.isRoot).map((n) => Math.hypot(n.x ?? 0, n.y ?? 0));
+              const max = Math.max(...rs);
+              wrap.current?.setAttribute("data-spread", `${(rs.filter((r) => r < max / 2).length / rs.length).toFixed(2)} r=${Math.round(max)}`);
+            }
+            if (data.nodes.length > fittedCount.current) {
               fitCards();
               fittedCount.current = data.nodes.length;
             } else {
@@ -307,6 +339,7 @@ export function WotGraph({
             const x = cx - n.w / 2;
             const y = cy - n.h / 2;
             const ready = n.node.status === "ready";
+            const revoked = Boolean(n.node.key?.revocation);
             const dimmed = focusId !== null && !neighbors.has(n.id);
             const focused = n.id === focusId;
             const selected = n.id === selectedId && !n.isRoot;
@@ -330,8 +363,8 @@ export function WotGraph({
             ctx.fill();
             ctx.shadowColor = "transparent";
             ctx.lineWidth = focused || selected ? 1.5 : 1;
-            ctx.strokeStyle = focused || selected ? PULSE : n.isRoot ? INK : "rgba(0, 0, 0, 0.1)";
-            ctx.setLineDash(ready ? [] : [3, 3]);
+            ctx.strokeStyle = focused || selected ? PULSE : revoked ? REVOKED : n.isRoot ? INK : "rgba(0, 0, 0, 0.1)";
+            ctx.setLineDash(ready && !revoked ? [] : [3, 3]);
             ctx.stroke();
             ctx.setLineDash([]);
 
@@ -342,7 +375,7 @@ export function WotGraph({
             ctx.fillText(n.name, cx, cy - 6.5);
             ctx.font = `500 ${ID_SIZE}px ${FONT}`;
             ctx.fillStyle = n.isRoot ? "rgba(255, 255, 255, 0.62)" : MUTED;
-            ctx.fillText(n.id.slice(-8), cx, cy + 7.5);
+            ctx.fillText(revoked ? `${n.id.slice(-8)} · revoked` : n.id.slice(-8), cx, cy + 7.5);
             ctx.restore();
           }}
           nodePointerAreaPaint={(n, color, ctx) => {
@@ -352,6 +385,14 @@ export function WotGraph({
             ctx.fill();
           }}
         />
+      )}
+      {!settled && (
+        <p
+          role="status"
+          className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 rounded-full bg-white px-3 py-1.5 text-xs text-neutral-700 shadow-[0_0_0_0.5px_rgba(0,0,0,0.08),0_1px_2px_rgba(0,0,0,0.06),0_4px_12px_-4px_rgba(0,0,0,0.12)] tabular"
+        >
+          <ShimmerText>{progress}</ShimmerText>
+        </p>
       )}
     </div>
   );
