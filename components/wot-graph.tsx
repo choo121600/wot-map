@@ -24,7 +24,6 @@ type GraphLink = LinkObject<GraphNode, { id: string; edge: WotEdge }>;
 /* Colors follow haejeok agent-graph-clean (light): hairline links, one blue for whatever is in focus */
 const INK = "rgba(0, 0, 0, 0.88)";
 const MUTED = "rgba(0, 0, 0, 0.45)";
-const LINK = "rgba(0, 0, 0, 0.1)";
 const LINK_DIM = "rgba(0, 0, 0, 0.04)";
 const PULSE = "rgba(0, 96, 226, 0.8)";
 const PULSE_SOFT = "rgba(0, 96, 226, 0.14)";
@@ -37,6 +36,11 @@ const CARD_H = 38;
 /** Fully rounded ends, as the first version of the map */
 const RADIUS = CARD_H / 2;
 const MAX_NAME = 28;
+/** Minimum air between two cards, side by side and stacked */
+const GAP_X = 36;
+const GAP_Y = 30;
+/** Below this zoom names become unreadable, so the first view stops here instead of fitting everything */
+const MIN_FIT_ZOOM = 0.6;
 
 let measureCtx: CanvasRenderingContext2D | null = null;
 function textWidth(text: string, font: string): number {
@@ -62,7 +66,7 @@ function sizeOf(name: string, id: string): { w: number; h: number } {
  * apart along the axis the pair leans on, scaled by card size. Positions are corrected directly, so the last tick of
  * the simulation leaves no overlap even when thousands of links pull the cards together.
  */
-function rectCollide(gap: number, passes = 3) {
+function rectCollide(gapX: number, gapY: number, passes = 3) {
   let nodes: GraphNode[] = [];
   const force = () => {
     for (let pass = 0; pass < passes; pass++) {
@@ -72,9 +76,9 @@ function rectCollide(gap: number, passes = 3) {
           const b = nodes[j];
           const dx = (b.x ?? 0) - (a.x ?? 0);
           const dy = (b.y ?? 0) - (a.y ?? 0);
-          const ox = (a.w + b.w) / 2 + gap - Math.abs(dx);
+          const ox = (a.w + b.w) / 2 + gapX - Math.abs(dx);
           if (ox <= 0) continue;
-          const oy = (a.h + b.h) / 2 + gap - Math.abs(dy);
+          const oy = (a.h + b.h) / 2 + gapY - Math.abs(dy);
           if (oy <= 0) continue;
           // The fixed root never moves; its neighbor takes the whole push
           const aFixed = a.fx !== undefined;
@@ -185,11 +189,11 @@ export function WotGraph({
   useEffect(() => {
     const fg = graph.current;
     if (!fg) return;
-    fg.d3Force("collide", rectCollide(10));
-    fg.d3Force("charge")?.strength?.(-520);
+    fg.d3Force("collide", rectCollide(GAP_X, GAP_Y));
+    fg.d3Force("charge")?.strength?.(-900);
     // Dense maps have thousands of links; their pull is weakened so the cards can spread out
     const perNode = data.links.length / Math.max(1, data.nodes.length);
-    fg.d3Force("link")?.distance?.(140).strength?.(Math.min(0.3, 1.5 / Math.max(1, perNode)));
+    fg.d3Force("link")?.distance?.(180).strength?.(Math.min(0.3, 1.5 / Math.max(1, perNode)));
     fg.d3ReheatSimulation();
   }, [data, size.width]);
 
@@ -226,9 +230,20 @@ export function WotGraph({
     }
     const margin = Math.min(48, size.width * 0.04);
     const k = Math.min((size.width - margin * 2) / (maxX - minX), (size.height - margin * 2) / (maxY - minY), 1.25);
-    fg.centerAt((minX + maxX) / 2, (minY + maxY) / 2, 600);
-    fg.zoom(k, 600);
+    if (k >= MIN_FIT_ZOOM) {
+      fg.centerAt((minX + maxX) / 2, (minY + maxY) / 2, 600);
+      fg.zoom(k, 600);
+      return;
+    }
+    // A map too big to read in one screen opens on the searched key at a readable size; zoom out for the rest
+    const root = data.nodes.find((n) => n.isRoot);
+    fg.centerAt(root?.x ?? 0, root?.y ?? 0, 600);
+    fg.zoom(MIN_FIT_ZOOM, 600);
   };
+
+  // Thousands of hairlines turn into a gray haze, so lines fade as the map gets denser
+  const linkAlpha = Math.max(0.025, Math.min(0.1, 0.1 * Math.sqrt(200 / Math.max(1, data.links.length))));
+  const linkColor = `rgba(0, 0, 0, ${linkAlpha.toFixed(3)})`;
 
   const inFocus = (link: GraphLink) => focusId !== null && (endpoint(link.source) === focusId || endpoint(link.target) === focusId);
 
@@ -256,7 +271,7 @@ export function WotGraph({
             const fg = graph.current;
             if (!fg) return;
             // The simulation can stop with links still holding cards together; settle them for good
-            const settle = rectCollide(10, 20);
+            const settle = rectCollide(GAP_X, GAP_Y, 20);
             settle.initialize(data.nodes);
             let overlaps = countOverlaps(data.nodes);
             for (let round = 0; overlaps > 0 && round < 50; round++) {
@@ -272,7 +287,7 @@ export function WotGraph({
               fg.zoom(fg.zoom(), 0); // redraw the settled positions
             }
           }}
-          linkColor={(l) => (inFocus(l) ? PULSE : focusId ? LINK_DIM : LINK)}
+          linkColor={(l) => (inFocus(l) ? PULSE : focusId ? LINK_DIM : linkColor)}
           linkWidth={(l) => (inFocus(l) ? 1.4 : 1)}
           linkLineDash={(l) => (l.edge.status === "unverifiable" ? [3, 4] : null)}
           // Arrows sit mid-link: their ends hide under the cards
