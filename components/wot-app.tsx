@@ -218,14 +218,14 @@ export function WotApp() {
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <section className="relative min-h-[55vh] flex-1 bg-neutral-50 lg:min-h-0" aria-label="Signature graph">
+        <section className="relative min-h-[55vh] flex-1 overflow-hidden bg-white lg:min-h-0" aria-label="Signature graph">
           <WotGraph snapshot={snapshot} selectedId={selectedId} onSelect={setSelectedId} />
           <div className="pointer-events-none absolute bottom-3 left-3 rounded-lg bg-white/90 px-3 py-2 text-xs text-neutral-600 shadow-[0_1px_3px_rgb(0_0_0/0.08)] tabular">
             <p>
               {ready} keys · {snapshot.edges.length} certifications
               {loading > 0 && <> · loading {loading}</>}
             </p>
-            <p className="mt-0.5 hidden text-neutral-500 sm:block">Arrow points from signer to signed key. Dashed: not on keyserver.</p>
+            <p className="mt-0.5 hidden text-neutral-500 sm:block">Arrows point from signer to signed key. Hover a key to trace its signatures.</p>
             {snapshot.invalid > 0 && (
               <p className="mt-0.5 text-amber-700">{snapshot.invalid} signatures failed verification and are hidden.</p>
             )}

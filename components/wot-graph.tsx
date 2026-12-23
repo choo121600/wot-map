@@ -1,5 +1,6 @@
 "use client";
 
+import { forceCollide } from "d3-force-3d";
 import dynamic from "next/dynamic";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ForceGraphMethods, LinkObject, NodeObject } from "react-force-graph-2d";
@@ -13,31 +14,51 @@ type GraphNode = NodeObject<{
   id: string;
   node: WotNode;
   isRoot: boolean;
-  /** Pill size in graph units, set while drawing and reused for hit-testing */
-  w?: number;
-  h?: number;
+  name: string;
+  /** Card size in graph units, measured from the label */
+  w: number;
+  h: number;
 }>;
 
-type GraphLink = LinkObject<GraphNode, { id: string; edge: WotEdge; curved: boolean }>;
+type GraphLink = LinkObject<GraphNode, { id: string; edge: WotEdge }>;
 
-const INK = "oklch(0.205 0 0)";
-const MUTED = "oklch(0.556 0 0)";
-const LINE = "oklch(0.87 0 0)";
-const SELECT = "oklch(0.55 0.17 255)";
+/* Colors follow haejeok agent-graph-clean (light): hairline links, one blue for whatever is in focus */
+const INK = "rgba(0, 0, 0, 0.88)";
+const MUTED = "rgba(0, 0, 0, 0.45)";
+const LINK = "rgba(0, 0, 0, 0.1)";
+const LINK_DIM = "rgba(0, 0, 0, 0.04)";
+const PULSE = "rgba(0, 96, 226, 0.8)";
+const PULSE_SOFT = "rgba(0, 96, 226, 0.14)";
 const FONT = "Geist, ui-sans-serif, system-ui, sans-serif";
 
-function labelFor(node: WotNode): { title: string; sub: string } {
-  const short = node.id.slice(-8);
-  if (node.status === "loading") return { title: short, sub: "loading" };
-  if (node.status !== "ready" || !node.key) return { title: short, sub: "not on keyserver" };
-  const name = parseUid(node.key.uids[0] ?? short).name;
-  return { title: name.length > 24 ? `${name.slice(0, 23)}…` : name, sub: short };
+const NAME_SIZE = 12;
+const ID_SIZE = 10.5;
+const PAD_X = 14;
+const CARD_H = 38;
+/** Fully rounded ends, as the first version of the map */
+const RADIUS = CARD_H / 2;
+const MAX_NAME = 28;
+
+let measureCtx: CanvasRenderingContext2D | null = null;
+function textWidth(text: string, font: string): number {
+  measureCtx ??= document.createElement("canvas").getContext("2d");
+  if (!measureCtx) return text.length * 7;
+  measureCtx.font = font;
+  return measureCtx.measureText(text).width;
 }
 
-function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
-  ctx.beginPath();
-  ctx.roundRect(x, y, w, h, r);
+function nameOf(node: WotNode): string {
+  if (node.status !== "ready" || !node.key) return node.status === "loading" ? "Loading…" : "Not on keyserver";
+  const name = parseUid(node.key.uids[0] ?? node.id).name;
+  return name.length > MAX_NAME ? `${name.slice(0, MAX_NAME - 1)}…` : name;
 }
+
+function sizeOf(name: string, id: string): { w: number; h: number } {
+  const w = Math.max(textWidth(name, `600 ${NAME_SIZE}px ${FONT}`), textWidth(id, `500 ${ID_SIZE}px ${FONT}`));
+  return { w: Math.ceil(w) + PAD_X * 2, h: CARD_H };
+}
+
+const endpoint = (end: GraphLink["source"]) => (typeof end === "object" ? (end as GraphNode).id : String(end));
 
 export function WotGraph({
   snapshot,
@@ -50,10 +71,13 @@ export function WotGraph({
 }) {
   const wrap = useRef<HTMLDivElement>(null);
   const graph = useRef<ForceGraphMethods<GraphNode, GraphLink> | undefined>(undefined);
+  /** Node count the view was last fitted to; the view refits once the layout settles after the map grew */
+  const fittedCount = useRef(0);
   // A plain mutable cache: force-graph writes positions into these objects, so they must outlive renders
   const [cache] = useState(() => new Map<string, GraphNode>());
-  const fittedFor = useRef<string | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
+  const [hoverId, setHoverId] = useState<string | null>(null);
+  const [reducedMotion, setReducedMotion] = useState(false);
 
   useEffect(() => {
     const el = wrap.current;
@@ -62,60 +86,94 @@ export function WotGraph({
       setSize({ width: Math.round(entry.contentRect.width), height: Math.round(entry.contentRect.height) });
     });
     observer.observe(el);
-    return () => observer.disconnect();
+    const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const sync = () => setReducedMotion(media.matches);
+    sync();
+    media.addEventListener("change", sync);
+    return () => {
+      observer.disconnect();
+      media.removeEventListener("change", sync);
+    };
   }, []);
 
-  // force-graph keeps positions on the node objects, so the same object is reused for a key across snapshots
   const data = useMemo(() => {
     const live = new Set(snapshot.nodes.map((n) => n.id));
     for (const id of cache.keys()) if (!live.has(id)) cache.delete(id);
     const nodes = snapshot.nodes.map((node) => {
+      const isRoot = node.id === snapshot.rootId;
+      const name = nameOf(node);
+      const { w, h } = sizeOf(name, node.id.slice(-8));
       const existing = cache.get(node.id);
       if (existing) {
-        existing.node = node;
-        existing.isRoot = node.id === snapshot.rootId;
+        Object.assign(existing, { node, isRoot, name, w, h });
         return existing;
       }
-      const created: GraphNode = { id: node.id, node, isRoot: node.id === snapshot.rootId };
-      if (created.isRoot) {
+      const created: GraphNode = { id: node.id, node, isRoot, name, w, h };
+      if (isRoot) {
         created.fx = 0;
         created.fy = 0;
       }
       cache.set(node.id, created);
       return created;
     });
-    const pairs = new Set(snapshot.edges.map((e) => `${e.source}>${e.target}`));
-    const links: GraphLink[] = snapshot.edges.map((edge) => ({
-      id: edge.id,
-      source: edge.source,
-      target: edge.target,
-      edge,
-      curved: pairs.has(`${edge.target}>${edge.source}`),
-    }));
+    const links: GraphLink[] = snapshot.edges.map((edge) => ({ id: edge.id, source: edge.source, target: edge.target, edge }));
     return { nodes, links };
   }, [snapshot, cache]);
 
-  // Labels are wide pills, so they need more room than force-graph's dot-sized defaults
+  // Cards are wide, so they repel harder than force-graph's dot-sized defaults and never overlap
   useEffect(() => {
     const fg = graph.current;
     if (!fg) return;
-    fg.d3Force("charge")?.strength?.(-420);
-    fg.d3Force("link")?.distance?.(110);
+    fg.d3Force("collide", forceCollide<GraphNode>((n) => n.w / 2 + 8).strength(0.9));
+    fg.d3Force("charge")?.strength?.(-520);
+    fg.d3Force("link")?.distance?.(130);
+    fg.d3ReheatSimulation();
   }, [data, size.width]);
 
-  // A new map gets fitted to the viewport once its layout settles; expanding later keeps the user's view
   useEffect(() => {
-    fittedFor.current = null;
+    fittedCount.current = 0;
   }, [snapshot.rootId]);
 
-  const endpoint = (end: GraphLink["source"]) => (typeof end === "object" ? (end as GraphNode).id : String(end));
-  const touchesSelection = (link: GraphLink) =>
-    selectedId !== null && (endpoint(link.source) === selectedId || endpoint(link.target) === selectedId);
+  // Hover traces a key; a selection keeps tracing it. The searched key is the default selection and every
+  // edge touches it, so selecting it highlights nothing rather than everything.
+  const focusId = hoverId ?? (selectedId !== snapshot.rootId ? selectedId : null);
+  const neighbors = useMemo(() => {
+    const set = new Set<string>();
+    if (!focusId) return set;
+    set.add(focusId);
+    for (const link of data.links) {
+      const s = endpoint(link.source);
+      const t = endpoint(link.target);
+      if (s === focusId) set.add(t);
+      if (t === focusId) set.add(s);
+    }
+    return set;
+  }, [data, focusId]);
+
+  /** zoomToFit only sees node centers; this fits the cards themselves so none is cut at the edge */
+  const fitCards = () => {
+    const fg = graph.current;
+    if (!fg || !data.nodes.length) return;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const n of data.nodes) {
+      minX = Math.min(minX, (n.x ?? 0) - n.w / 2);
+      maxX = Math.max(maxX, (n.x ?? 0) + n.w / 2);
+      minY = Math.min(minY, (n.y ?? 0) - n.h / 2);
+      maxY = Math.max(maxY, (n.y ?? 0) + n.h / 2);
+    }
+    const margin = Math.min(48, size.width * 0.04);
+    const k = Math.min((size.width - margin * 2) / (maxX - minX), (size.height - margin * 2) / (maxY - minY), 1.25);
+    fg.centerAt((minX + maxX) / 2, (minY + maxY) / 2, 600);
+    fg.zoom(k, 600);
+  };
+
+  const inFocus = (link: GraphLink) => focusId !== null && (endpoint(link.source) === focusId || endpoint(link.target) === focusId);
 
   return (
     <div
       ref={wrap}
-      className="absolute inset-0"
+      className="absolute inset-0 bg-[radial-gradient(rgba(0,0,0,0.07)_1px,transparent_1px)] [background-size:22px_22px]"
+      style={{ cursor: hoverId ? "pointer" : "grab" }}
       role="img"
       aria-label={`Graph of ${snapshot.nodes.length} keys and ${snapshot.edges.length} certifications. The panel lists the same keys.`}
     >
@@ -126,72 +184,79 @@ export function WotGraph({
           height={size.height}
           graphData={data}
           backgroundColor="rgba(0,0,0,0)"
-          minZoom={0.2}
-          maxZoom={6}
-          cooldownTicks={120}
+          minZoom={0.15}
+          maxZoom={5}
+          cooldownTicks={160}
+          d3VelocityDecay={0.35}
+          cooldownTime={3000}
           onEngineStop={() => {
-            if (fittedFor.current === null) {
-              graph.current?.zoomToFit(500, 64);
-              fittedFor.current = snapshot.rootId;
-            }
+            // Wait for the keys still loading, so the first fit is not made around the searched key alone
+            if (snapshot.busy || data.nodes.length <= fittedCount.current) return;
+            fitCards();
+            fittedCount.current = data.nodes.length;
           }}
-          linkColor={(link) => (touchesSelection(link) ? INK : LINE)}
-          linkWidth={(link) => (touchesSelection(link) ? 1.6 : 1)}
-          linkLineDash={(link) => (link.edge.status === "unverifiable" ? [3, 3] : null)}
-          linkCurvature={(link) => (link.curved ? 0.18 : 0)}
-          linkDirectionalArrowLength={5}
-          linkDirectionalArrowRelPos={0.55}
-          linkDirectionalArrowColor={(link) => (touchesSelection(link) ? INK : MUTED)}
-          onNodeClick={(node) => onSelect(node.id)}
+          linkColor={(l) => (inFocus(l) ? PULSE : focusId ? LINK_DIM : LINK)}
+          linkWidth={(l) => (inFocus(l) ? 1.4 : 1)}
+          linkLineDash={(l) => (l.edge.status === "unverifiable" ? [3, 4] : null)}
+          // Arrows sit mid-link: their ends hide under the cards
+          linkDirectionalArrowLength={(l) => (inFocus(l) ? 6 : 3.5)}
+          linkDirectionalArrowRelPos={0.5}
+          linkDirectionalArrowColor={(l) => (inFocus(l) ? PULSE : focusId ? LINK_DIM : "rgba(0, 0, 0, 0.22)")}
+          linkDirectionalParticles={(l) => (inFocus(l) && !reducedMotion ? 2 : 0)}
+          linkDirectionalParticleSpeed={0.007}
+          linkDirectionalParticleWidth={3}
+          linkDirectionalParticleColor={() => PULSE}
+          onNodeHover={(n) => setHoverId(n ? n.id : null)}
+          onNodeClick={(n) => onSelect(n.id)}
           onBackgroundClick={() => onSelect(null)}
-          nodeCanvasObject={(node, ctx, scale) => {
-            const { title, sub } = labelFor(node.node);
-            const titleSize = 12 / Math.max(scale, 0.8);
-            const subSize = 10 / Math.max(scale, 0.8);
-            ctx.font = `600 ${titleSize}px ${FONT}`;
-            const titleWidth = ctx.measureText(title).width;
-            ctx.font = `500 ${subSize}px ${FONT}`;
-            const subWidth = ctx.measureText(sub).width;
-            const padX = 9 / Math.max(scale, 0.8);
-            const w = Math.max(titleWidth, subWidth) + padX * 2;
-            const h = titleSize + subSize + padX * 1.4;
-            node.w = w;
-            node.h = h;
-            const x = (node.x ?? 0) - w / 2;
-            const y = (node.y ?? 0) - h / 2;
-            const ready = node.node.status === "ready";
-            const selected = node.id === selectedId;
+          nodeCanvasObject={(n, ctx) => {
+            const cx = n.x ?? 0;
+            const cy = n.y ?? 0;
+            const x = cx - n.w / 2;
+            const y = cy - n.h / 2;
+            const ready = n.node.status === "ready";
+            const dimmed = focusId !== null && !neighbors.has(n.id);
+            const focused = n.id === focusId;
+            const selected = n.id === selectedId && !n.isRoot;
+            ctx.save();
+            ctx.globalAlpha = dimmed ? 0.3 : 1;
 
-            if (selected) {
-              roundRect(ctx, x - 3 / scale, y - 3 / scale, w + 6 / scale, h + 6 / scale, h / 2 + 3 / scale);
-              ctx.fillStyle = SELECT;
+            if (focused || selected) {
+              ctx.beginPath();
+              ctx.roundRect(x - 4, y - 4, n.w + 8, n.h + 8, RADIUS + 4);
+              ctx.fillStyle = PULSE_SOFT;
               ctx.fill();
             }
-            roundRect(ctx, x, y, w, h, h / 2);
-            ctx.fillStyle = node.isRoot ? INK : "#ffffff";
+
+            // White card with a hairline and a soft offset shadow, as haejeok clean cards
+            ctx.beginPath();
+            ctx.roundRect(x, y, n.w, n.h, RADIUS);
+            ctx.shadowColor = "rgba(0, 0, 0, 0.1)";
+            ctx.shadowBlur = 6;
+            ctx.shadowOffsetY = 1.5;
+            ctx.fillStyle = n.isRoot ? INK : "#ffffff";
             ctx.fill();
-            ctx.lineWidth = 1 / scale;
-            ctx.setLineDash(ready ? [] : [3 / scale, 3 / scale]);
-            ctx.strokeStyle = node.isRoot ? INK : node.node.expanded ? INK : "oklch(0.8 0 0)";
+            ctx.shadowColor = "transparent";
+            ctx.lineWidth = focused || selected ? 1.5 : 1;
+            ctx.strokeStyle = focused || selected ? PULSE : n.isRoot ? INK : "rgba(0, 0, 0, 0.1)";
+            ctx.setLineDash(ready ? [] : [3, 3]);
             ctx.stroke();
             ctx.setLineDash([]);
 
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
-            const cx = node.x ?? 0;
-            const cy = node.y ?? 0;
-            ctx.font = `600 ${titleSize}px ${FONT}`;
-            ctx.fillStyle = node.isRoot ? "#ffffff" : ready ? INK : MUTED;
-            ctx.fillText(title, cx, cy - subSize / 2 - 0.5 / scale);
-            ctx.font = `500 ${subSize}px ${FONT}`;
-            ctx.fillStyle = node.isRoot ? "oklch(0.8 0 0)" : MUTED;
-            ctx.fillText(sub, cx, cy + titleSize / 2 + 0.5 / scale);
+            ctx.font = `600 ${NAME_SIZE}px ${FONT}`;
+            ctx.fillStyle = n.isRoot ? "#fcfcfc" : ready ? INK : MUTED;
+            ctx.fillText(n.name, cx, cy - 6.5);
+            ctx.font = `500 ${ID_SIZE}px ${FONT}`;
+            ctx.fillStyle = n.isRoot ? "rgba(255, 255, 255, 0.62)" : MUTED;
+            ctx.fillText(n.id.slice(-8), cx, cy + 7.5);
+            ctx.restore();
           }}
-          nodePointerAreaPaint={(node, color, ctx) => {
-            const w = node.w ?? 40;
-            const h = node.h ?? 20;
+          nodePointerAreaPaint={(n, color, ctx) => {
             ctx.fillStyle = color;
-            roundRect(ctx, (node.x ?? 0) - w / 2, (node.y ?? 0) - h / 2, w, h, h / 2);
+            ctx.beginPath();
+            ctx.roundRect((n.x ?? 0) - n.w / 2, (n.y ?? 0) - n.h / 2, n.w, n.h, RADIUS);
             ctx.fill();
           }}
         />
