@@ -41,6 +41,8 @@ const stats = await page.locator("text=/\\d+ keys · \\d+ certifications/").inne
 console.log(`     stats: ${stats}`);
 check(/^1[5-9] keys|^[2-9]\d keys/.test(stats), "root signers loaded");
 check((await page.getByText("verified").count()) > 5, "certifications verified in browser");
+const overlaps = () => page.locator("[data-overlaps]").getAttribute("data-overlaps");
+check((await overlaps()) === "0", `no overlapping name cards (${await overlaps()})`);
 
 // 3. select a signer from the panel, then expand it
 // Opens the most recent signer in the panel list
@@ -57,6 +59,15 @@ await page.waitForTimeout(6000);
 const after = await page.locator("text=/\\d+ keys · \\d+ certifications/").innerText();
 console.log(`     after expand: ${after}`);
 await page.screenshot({ path: `${shots}expanded.png` });
+
+// A dense map: 150 keys and thousands of certifications must still lay out without overlapping cards
+await page.goto(`${base}?q=E90F0889545E78C82A9DE74EAF2283AA76E2AC7B`);
+await page.getByText(/Certified by \d+ keys/).waitFor({ timeout: 90000 });
+await page.waitForFunction(() => !/loading \d/.test(document.body.innerText), null, { timeout: 120000 });
+await page.waitForFunction(() => document.querySelector("[data-overlaps]"), null, { timeout: 30000 });
+await page.waitForTimeout(10000);
+await page.screenshot({ path: `${shots}dense.png` });
+check((await overlaps()) === "0", `dense map has no overlapping cards (${await overlaps()})`);
 
 // 4. key-ID deep link, and an ambiguous / unknown query
 await page.goto(`${base}?q=0xBE7A512CBC72067A`);

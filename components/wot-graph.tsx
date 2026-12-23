@@ -1,6 +1,5 @@
 "use client";
 
-import { forceCollide } from "d3-force-3d";
 import dynamic from "next/dynamic";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ForceGraphMethods, LinkObject, NodeObject } from "react-force-graph-2d";
@@ -56,6 +55,68 @@ function nameOf(node: WotNode): string {
 function sizeOf(name: string, id: string): { w: number; h: number } {
   const w = Math.max(textWidth(name, `600 ${NAME_SIZE}px ${FONT}`), textWidth(id, `500 ${ID_SIZE}px ${FONT}`));
   return { w: Math.ceil(w) + PAD_X * 2, h: CARD_H };
+}
+
+/**
+ * Keeps cards from overlapping as rectangles, not circles: every tick, each overlapping pair is pushed
+ * apart along the axis the pair leans on, scaled by card size. Positions are corrected directly, so the last tick of
+ * the simulation leaves no overlap even when thousands of links pull the cards together.
+ */
+function rectCollide(gap: number, passes = 3) {
+  let nodes: GraphNode[] = [];
+  const force = () => {
+    for (let pass = 0; pass < passes; pass++) {
+      for (let i = 0; i < nodes.length; i++) {
+        const a = nodes[i];
+        for (let j = i + 1; j < nodes.length; j++) {
+          const b = nodes[j];
+          const dx = (b.x ?? 0) - (a.x ?? 0);
+          const dy = (b.y ?? 0) - (a.y ?? 0);
+          const ox = (a.w + b.w) / 2 + gap - Math.abs(dx);
+          if (ox <= 0) continue;
+          const oy = (a.h + b.h) / 2 + gap - Math.abs(dy);
+          if (oy <= 0) continue;
+          // The fixed root never moves; its neighbor takes the whole push
+          const aFixed = a.fx !== undefined;
+          const bFixed = b.fx !== undefined;
+          const shareA = aFixed ? 0 : bFixed ? 1 : 0.5;
+          const shareB = 1 - shareA;
+          // Push along the axis the pair already leans on, relative to card size. Always taking the shorter
+          // move stacks wide cards into a column.
+          if (Math.abs(dx) / (a.w + b.w) >= Math.abs(dy) / (a.h + b.h)) {
+            const sign = dx === 0 ? (i % 2 ? 1 : -1) : Math.sign(dx);
+            a.x = (a.x ?? 0) - sign * ox * shareA;
+            b.x = (b.x ?? 0) + sign * ox * shareB;
+            a.vx = 0;
+            b.vx = 0;
+          } else {
+            const sign = dy === 0 ? (j % 2 ? 1 : -1) : Math.sign(dy);
+            a.y = (a.y ?? 0) - sign * oy * shareA;
+            b.y = (b.y ?? 0) + sign * oy * shareB;
+            a.vy = 0;
+            b.vy = 0;
+          }
+        }
+      }
+    }
+  };
+  force.initialize = (n: GraphNode[]) => {
+    nodes = n;
+  };
+  return force;
+}
+
+/** Number of card pairs that still overlap; exposed on the graph element for tests */
+function countOverlaps(nodes: GraphNode[]): number {
+  let count = 0;
+  for (let i = 0; i < nodes.length; i++) {
+    for (let j = i + 1; j < nodes.length; j++) {
+      const a = nodes[i];
+      const b = nodes[j];
+      if (Math.abs((a.x ?? 0) - (b.x ?? 0)) < (a.w + b.w) / 2 && Math.abs((a.y ?? 0) - (b.y ?? 0)) < (a.h + b.h) / 2) count++;
+    }
+  }
+  return count;
 }
 
 const endpoint = (end: GraphLink["source"]) => (typeof end === "object" ? (end as GraphNode).id : String(end));
@@ -124,9 +185,11 @@ export function WotGraph({
   useEffect(() => {
     const fg = graph.current;
     if (!fg) return;
-    fg.d3Force("collide", forceCollide<GraphNode>((n) => n.w / 2 + 8).strength(0.9));
+    fg.d3Force("collide", rectCollide(10));
     fg.d3Force("charge")?.strength?.(-520);
-    fg.d3Force("link")?.distance?.(130);
+    // Dense maps have thousands of links; their pull is weakened so the cards can spread out
+    const perNode = data.links.length / Math.max(1, data.nodes.length);
+    fg.d3Force("link")?.distance?.(140).strength?.(Math.min(0.3, 1.5 / Math.max(1, perNode)));
     fg.d3ReheatSimulation();
   }, [data, size.width]);
 
@@ -188,12 +251,26 @@ export function WotGraph({
           maxZoom={5}
           cooldownTicks={160}
           d3VelocityDecay={0.35}
-          cooldownTime={3000}
+          cooldownTime={Math.min(9000, 3000 + data.nodes.length * 30)}
           onEngineStop={() => {
+            const fg = graph.current;
+            if (!fg) return;
+            // The simulation can stop with links still holding cards together; settle them for good
+            const settle = rectCollide(10, 20);
+            settle.initialize(data.nodes);
+            let overlaps = countOverlaps(data.nodes);
+            for (let round = 0; overlaps > 0 && round < 50; round++) {
+              settle();
+              overlaps = countOverlaps(data.nodes);
+            }
+            wrap.current?.setAttribute("data-overlaps", String(overlaps));
             // Wait for the keys still loading, so the first fit is not made around the searched key alone
-            if (snapshot.busy || data.nodes.length <= fittedCount.current) return;
-            fitCards();
-            fittedCount.current = data.nodes.length;
+            if (!snapshot.busy && data.nodes.length > fittedCount.current) {
+              fitCards();
+              fittedCount.current = data.nodes.length;
+            } else {
+              fg.zoom(fg.zoom(), 0); // redraw the settled positions
+            }
           }}
           linkColor={(l) => (inFocus(l) ? PULSE : focusId ? LINK_DIM : LINK)}
           linkWidth={(l) => (inFocus(l) ? 1.4 : 1)}
